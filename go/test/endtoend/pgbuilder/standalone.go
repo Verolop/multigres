@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -27,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/multigres/multigres/go/test/utils"
 	"github.com/multigres/multigres/go/tools/executil"
 )
 
@@ -104,10 +104,7 @@ func startStandalone(t *testing.T, ctx context.Context, binDir, rootDir, authMet
 		password = "pgbuilder"
 	}
 
-	port, err := pickFreePort()
-	if err != nil {
-		return nil, fmt.Errorf("pick free port: %w", err)
-	}
+	port := utils.GetFreePort(t)
 
 	dataDir := filepath.Join(rootDir, "data")
 	logPath := filepath.Join(rootDir, "postgres.log")
@@ -248,15 +245,4 @@ func (s *Standalone) Stop() error {
 	_, _ = s.cmd.Stop(context.Background())
 	s.cmd = nil
 	return nil
-}
-
-// pickFreePort asks the kernel for an unused TCP port by binding :0, then
-// closes the listener and returns the port.
-func pickFreePort() (int, error) {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
-	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port, nil
 }
