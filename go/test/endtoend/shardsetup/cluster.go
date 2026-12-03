@@ -516,6 +516,18 @@ func (s *ShardSetup) Cleanup(testsFailed bool) {
 		mo.TerminateGracefully(logf, 5*time.Second)
 	}
 
+	// Join etcd shutdown before removing its data directory. Cancelling the
+	// running context alone only starts asynchronous orphan-wrapper cleanup.
+	if s.EtcdCmd != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, stopped := s.EtcdCmd.Stop(ctx)
+		cancel()
+		if !stopped {
+			logf("etcd did not stop; preserving the test directory")
+			testsFailed = true
+		}
+	}
+
 	// Cancel the context to terminate any remaining processes. Processes
 	// wrapped in run_in_test.sh (etcd) are started with
 	// context.Background() and use a separate goroutine to detect context

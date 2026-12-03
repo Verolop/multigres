@@ -127,6 +127,10 @@ func StartEtcd(ctx context.Context, t *testing.T, dataDir string) (string, *exec
 	// Set MULTIGRES_TESTDATA_DIR for directory-deletion triggered cleanup
 	cmd.AddEnv("MULTIGRES_TESTDATA_DIR=" + dataDir)
 
+	// Escalation must stop etcd too, even if its orphan-protection wrapper
+	// cannot run its signal handler.
+	cmd.WithProcessGroup()
+
 	if err := cmd.Start(); err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, "failed to start etcd")
