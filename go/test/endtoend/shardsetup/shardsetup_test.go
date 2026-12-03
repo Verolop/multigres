@@ -15,6 +15,7 @@
 package shardsetup
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"os"
@@ -28,7 +29,29 @@ import (
 
 	clustermetadatapb "github.com/multigres/multigres/go/pb/clustermetadata"
 	"github.com/multigres/multigres/go/test/utils"
+	"github.com/multigres/multigres/go/tools/executil"
 )
+
+func TestCleanupStopsEtcdBeforeRemovingDirectory(t *testing.T) {
+	// A stopped process cannot act on SIGTERM. Cleanup must wait for its
+	// shutdown rather than delete the directory while shutdown is pending.
+	cmd := executil.Command(context.Background(), "sleep", "60")
+	require.NoError(t, cmd.Start())
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_, stopped := cmd.Kill(ctx)
+		assert.True(t, stopped)
+	})
+	require.NoError(t, cmd.Suspend())
+	removed := false
+	setup := &ShardSetup{EtcdCmd: cmd, TempDirCleanup: func() {
+		removed = true
+		assert.False(t, cmd.IsRunningOrZombie(), "etcd must exit before directory removal")
+	}}
+	setup.Cleanup(false)
+	assert.True(t, removed, "successful shutdown must still remove the directory")
+}
 
 func skipIfShort(t *testing.T) {
 	t.Helper()
