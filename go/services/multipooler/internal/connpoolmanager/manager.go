@@ -717,6 +717,13 @@ func (m *Manager) GetAdminConn(ctx context.Context) (admin.PooledConn, error) {
 	return adminPool.Get(ctx)
 }
 
+// IsAdminBackend identifies a backend generation owned by the admin pool.
+func (m *Manager) IsAdminBackend(pid int32, start string) bool {
+	m.createMu.Lock()
+	defer m.createMu.Unlock()
+	return m.adminPool != nil && m.adminPool.OwnsBackend(pid, start)
+}
+
 // --- Regular Pool Operations ---
 
 // GetRegularConn acquires a regular connection for the specified user,

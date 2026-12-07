@@ -31,7 +31,10 @@ import (
 	"github.com/multigres/multigres/go/services/multipooler/internal/pools/connpool"
 )
 
+const testBackendIdentityQuery = "SELECT extract(epoch FROM backend_start)::text FROM pg_stat_activity WHERE pid = pg_backend_pid()"
+
 func newTestPool(_ *testing.T, server *fakepgserver.Server) *Pool {
+	server.AddQuery(testBackendIdentityQuery, fakepgserver.MakeResult([]string{"extract"}, [][]any{{"1234567890.000001"}}))
 	pool := NewPool(context.Background(), &PoolConfig{
 		ClientConfig: server.ClientConfig(),
 		ConnPoolConfig: &connpool.Config{
@@ -41,6 +44,84 @@ func newTestPool(_ *testing.T, server *fakepgserver.Server) *Pool {
 	})
 	pool.Open()
 	return pool
+}
+
+func TestPool_GetIdentityCancellation(t *testing.T) {
+	server := fakepgserver.New(t)
+	defer server.Close()
+	pool := newTestPool(t, server)
+	defer pool.Close()
+	server.DeleteQuery(testBackendIdentityQuery)
+	entered, release := make(chan struct{}), make(chan struct{})
+	server.AddQueryPatternWithCallback("SELECT extract.*", fakepgserver.MakeResult([]string{"extract"}, [][]any{{"1234567890.000001"}}), func(string) {
+		close(entered)
+		<-release
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	finished := make(chan error, 1)
+	go func() {
+		conn, err := pool.Get(ctx)
+		if conn != nil {
+			conn.Conn.Close()
+			conn.Recycle()
+		}
+		finished <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		close(release)
+		t.Fatal("identity query did not start")
+	}
+	cancel()
+	select {
+	case err := <-finished:
+		assert.ErrorIs(t, err, context.Canceled)
+		close(release)
+	case <-time.After(time.Second):
+		t.Error("pool acquisition ignored cancellation during identity query")
+		close(release)
+		<-finished
+	}
+}
+
+func TestPool_QueryCancellationReleasesBackend(t *testing.T) {
+	server := fakepgserver.New(t)
+	defer server.Close()
+	pool := newTestPool(t, server)
+	defer pool.Close()
+	pooled, err := pool.Get(t.Context())
+	require.NoError(t, err)
+	pid := int32(pooled.Conn.conn.ProcessID())
+	require.True(t, pool.OwnsBackend(pid, "1234567890.000001"))
+	entered, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	server.AddQueryPatternWithCallback("SELECT blocked", &sqltypes.Result{}, func(string) {
+		close(entered)
+		<-release
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	finished := make(chan error, 1)
+	go func() {
+		_, err := pooled.Conn.StatelessQuery(ctx, "SELECT blocked")
+		pooled.Recycle()
+		finished <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("query did not start")
+	}
+	cancel()
+	select {
+	case err := <-finished:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("query ignored cancellation")
+	}
+	assert.False(t, pool.OwnsBackend(pid, "1234567890.000001"), "discarded connection must release its backend identity")
 }
 
 func TestPool_GetConnection(t *testing.T) {

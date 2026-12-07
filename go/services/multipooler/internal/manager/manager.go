@@ -1528,15 +1528,20 @@ func (pm *MultipoolerManager) restartPostgresAsStandby(ctx context.Context, stat
 	return nil
 }
 
+type writeBackend struct {
+	pid   int32
+	start string
+}
+
 // getActiveWriteConnections returns connections that are performing write operations
-func (pm *MultipoolerManager) getActiveWriteConnections(ctx context.Context) ([]int32, error) {
+func (pm *MultipoolerManager) getActiveWriteConnections(ctx context.Context) ([]writeBackend, error) {
 	// Query for connections doing write operations
 	// Note: this is temporary, we can refactor this once we
 	// have the query pool. Thinking that we should have a
 	// specific user for the write pool and we can kill all connections
 	// associated with that user.
 	sql := `
-		SELECT pid
+		SELECT pid, extract(epoch FROM backend_start)::text
 		FROM pg_stat_activity
 		WHERE pid != pg_backend_pid()
 		  AND datname IS NOT NULL
@@ -1554,14 +1559,21 @@ func (pm *MultipoolerManager) getActiveWriteConnections(ctx context.Context) ([]
 		return nil, err
 	}
 
-	var pids []int32
+	var pids []writeBackend
 	if result != nil {
 		for _, row := range result.StructuredRows() {
 			pid, err := executor.GetInt32(row, 0)
 			if err != nil {
 				return nil, fmt.Errorf("failed to parse pid: %w", err)
 			}
-			pids = append(pids, pid)
+			start, err := executor.GetString(row, 1)
+			if err != nil {
+				return nil, fmt.Errorf("failed to parse backend start: %w", err)
+			}
+			if pm.connPoolMgr != nil && pm.connPoolMgr.IsAdminBackend(pid, start) {
+				continue
+			}
+			pids = append(pids, writeBackend{pid: pid, start: start})
 		}
 	}
 
@@ -1587,7 +1599,7 @@ func (pm *MultipoolerManager) terminateWriteConnections(ctx context.Context) (in
 
 	// Terminate each write connection
 	for _, pid := range pids {
-		if err := pm.adminExecArgs(ctx, "SELECT pg_terminate_backend($1)", pid); err != nil {
+		if err := pm.adminExecArgs(ctx, "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid = $1 AND extract(epoch FROM backend_start)::text = $2", pid.pid, pid.start); err != nil {
 			pm.logger.WarnContext(ctx, "failed to terminate write connection", "pid", pid, "error", err)
 		}
 	}

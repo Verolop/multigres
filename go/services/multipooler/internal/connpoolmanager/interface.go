@@ -71,6 +71,9 @@ type PoolManager interface {
 	// GetAdminConn acquires an admin connection from the pool.
 	GetAdminConn(ctx context.Context) (admin.PooledConn, error)
 
+	// IsAdminBackend identifies a backend generation owned by the admin pool.
+	IsAdminBackend(pid int32, start string) bool
+
 	// --- Regular Pool Operations ---
 
 	// GetRegularConn acquires a regular connection for the specified user,

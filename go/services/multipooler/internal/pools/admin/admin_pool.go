@@ -17,6 +17,7 @@ package admin
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/multigres/multigres/go/common/pgprotocol/client"
@@ -42,8 +43,25 @@ type PooledConn = *connpool.Pooled[*Conn]
 // The pool is intentionally small (typically 2-5 connections) and always has
 // connections available for kill operations.
 type Pool struct {
-	pool   *connpool.Pool[*Conn]
-	config *PoolConfig
+	pool     *connpool.Pool[*Conn]
+	config   *PoolConfig
+	backends sync.Map // *Conn -> backendIdentity, including borrowed connections
+}
+
+type backendIdentity struct {
+	pid   uint32
+	start string
+}
+
+// OwnsBackend checks a backend generation, not just a potentially reused PID.
+func (p *Pool) OwnsBackend(pid int32, start string) bool {
+	found := false
+	p.backends.Range(func(_, value any) bool {
+		identity := value.(backendIdentity)
+		found = identity.pid == uint32(pid) && identity.start == start
+		return !found
+	})
+	return found
 }
 
 // NewPool creates a new admin connection pool.
@@ -66,7 +84,13 @@ func (p *Pool) Open() {
 		if err != nil {
 			return nil, fmt.Errorf("failed to create admin connection: %w", err)
 		}
-		return NewConn(conn), nil
+		adminConn := NewConn(conn)
+		adminConn.owner = p
+		if err := adminConn.registerBackend(ctx); err != nil {
+			adminConn.Close()
+			return nil, err
+		}
+		return adminConn, nil
 	}
 
 	p.pool.Open(connector, nil)

@@ -53,7 +53,8 @@ var ErrPasswordExpired = errors.New("role password has expired")
 // pg_terminate_backend() and pg_cancel_backend().
 type Conn struct {
 	// conn is the underlying PostgreSQL connection.
-	conn *client.Conn
+	conn  *client.Conn
+	owner *Pool
 }
 
 // NewConn creates a new AdminConn wrapping the given client connection.
@@ -77,7 +78,29 @@ func (c *Conn) IsClosed() bool {
 
 // Close closes the underlying connection.
 func (c *Conn) Close() error {
+	if c.owner != nil {
+		c.owner.backends.Delete(c)
+	}
 	return c.conn.Close()
+}
+
+// registerBackend runs before the connection is exposed to administrative work.
+// Epoch text is independent of the session's timezone setting.
+func (c *Conn) registerBackend(ctx context.Context) error {
+	if c.owner == nil {
+		return nil
+	}
+	results, err := execQueryWithContextCancel(ctx, c.conn, func() ([]*sqltypes.Result, error) {
+		return c.conn.Query(ctx, "SELECT extract(epoch FROM backend_start)::text FROM pg_stat_activity WHERE pid = pg_backend_pid()")
+	})
+	if err != nil {
+		return err
+	}
+	if len(results) != 1 || len(results[0].Rows) != 1 || len(results[0].StructuredRows()[0].Values) != 1 {
+		return errors.New("missing admin backend identity")
+	}
+	c.owner.backends.Store(c, backendIdentity{pid: c.conn.ProcessID(), start: string(results[0].StructuredRows()[0].Values[0])})
+	return nil
 }
 
 // ApplySettings panics because admin connections don't support settings.
@@ -237,15 +260,19 @@ func (c *Conn) execOnLiveConn(ctx context.Context, op func() ([]*sqltypes.Result
 	if idleErr := c.conn.CheckIdle(); idleErr != nil {
 		// Admin connections are bare superuser connections with no session
 		// state to re-apply (Settings() returns nil, ApplySettings panics).
-		// A raw client.Conn.Reconnect is sufficient here.
+		// Refresh pool ownership before the new session executes any work.
 		if reconnectErr := c.conn.Reconnect(ctx); reconnectErr != nil {
-			c.conn.Close()
+			c.Close()
 			return nil, mterrors.Wrapf(reconnectErr, "replacing closed idle connection (%v)", idleErr)
+		}
+		if err := c.registerBackend(ctx); err != nil {
+			c.Close()
+			return nil, err
 		}
 	}
 	results, err := execQueryWithContextCancel(ctx, c.conn, op)
-	if err != nil && mterrors.IsConnectionDead(err) {
-		c.conn.Close()
+	if c.conn.IsClosed() || (err != nil && mterrors.IsConnectionDead(err)) {
+		c.Close()
 	}
 	return results, err
 }
@@ -259,8 +286,8 @@ func (c *Conn) queryNoReconnect(ctx context.Context, sql string) ([]*sqltypes.Re
 	results, err := execQueryWithContextCancel(ctx, c.conn, func() ([]*sqltypes.Result, error) {
 		return c.conn.Query(ctx, sql)
 	})
-	if err != nil && mterrors.IsConnectionDead(err) {
-		c.conn.Close()
+	if c.conn.IsClosed() || (err != nil && mterrors.IsConnectionDead(err)) {
+		c.Close()
 	}
 	return results, err
 }
@@ -270,8 +297,8 @@ func (c *Conn) queryArgsNoReconnect(ctx context.Context, sql string, args ...any
 	results, err := execQueryWithContextCancel(ctx, c.conn, func() ([]*sqltypes.Result, error) {
 		return c.conn.QueryArgs(ctx, sql, args...)
 	})
-	if err != nil && mterrors.IsConnectionDead(err) {
-		c.conn.Close()
+	if c.conn.IsClosed() || (err != nil && mterrors.IsConnectionDead(err)) {
+		c.Close()
 	}
 	return results, err
 }
@@ -440,7 +467,7 @@ func (c *Conn) execBackendFunc(ctx context.Context, sql, operation string, proce
 	case <-ctx.Done():
 		// Context cancelled - close the connection to abort the query.
 		// This ensures we don't leave a hung query on the server.
-		c.conn.Close()
+		c.Close()
 		return false, context.Cause(ctx)
 	case result := <-ch:
 		return result.success, result.err

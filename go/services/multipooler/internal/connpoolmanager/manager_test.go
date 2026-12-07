@@ -50,6 +50,8 @@ func resolveTestPgPassword(t *testing.T, config *Config) {
 func newTestManager(t *testing.T, server *fakepgserver.Server) *Manager {
 	t.Helper()
 
+	server.AddQuery("SELECT extract(epoch FROM backend_start)::text FROM pg_stat_activity WHERE pid = pg_backend_pid()",
+		fakepgserver.MakeResult([]string{"extract"}, [][]any{{"1234567890.000001"}}))
 	reg := viperutil.NewRegistry()
 	config := NewConfig(reg)
 	resolveTestPgPassword(t, config)

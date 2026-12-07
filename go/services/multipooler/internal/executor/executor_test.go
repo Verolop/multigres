@@ -226,6 +226,7 @@ func (m *stubPoolManager) CloseForReopen()                                      
 func (m *stubPoolManager) PgUser() string                                          { return "postgres" }
 func (m *stubPoolManager) PgDatabase() string                                      { return "postgres" }
 func (m *stubPoolManager) PgPassword() (string, bool)                              { return "", true }
+func (m *stubPoolManager) IsAdminBackend(int32, string) bool                       { return false }
 func (m *stubPoolManager) GetAdminConn(ctx context.Context) (admin.PooledConn, error) {
 	if m.adminErr != nil {
 		return nil, m.adminErr

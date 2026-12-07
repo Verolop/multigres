@@ -35,6 +35,8 @@ import (
 func newInternalQueryTestExecutor(t *testing.T, server *fakepgserver.Server) *Executor {
 	t.Helper()
 
+	server.AddQuery("SELECT extract(epoch FROM backend_start)::text FROM pg_stat_activity WHERE pid = pg_backend_pid()",
+		fakepgserver.MakeResult([]string{"extract"}, [][]any{{"1234567890.000001"}}))
 	reg := viperutil.NewRegistry()
 	config := connpoolmanager.NewConfig(reg)
 	// fakepgserver uses trust auth, so the password value is never consulted —

@@ -478,6 +478,8 @@ func TestStatelessQueryArgs_ReplacesConnClosedWhileIdle(t *testing.T) {
 // The pool is closed via t.Cleanup.
 func newTestAdminPool(t *testing.T, server *fakepgserver.Server) *admin.Pool {
 	t.Helper()
+	server.AddQuery("SELECT extract(epoch FROM backend_start)::text FROM pg_stat_activity WHERE pid = pg_backend_pid()",
+		fakepgserver.MakeResult([]string{"extract"}, [][]any{{"1234567890.000001"}}))
 	pool := admin.NewPool(context.Background(), &admin.PoolConfig{
 		ClientConfig: server.ClientConfig(),
 		ConnPoolConfig: &connpool.Config{
