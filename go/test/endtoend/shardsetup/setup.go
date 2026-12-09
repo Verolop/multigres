@@ -474,6 +474,28 @@ func New(t *testing.T, opts ...SetupOption) *ShardSetup {
 	// This context is cancelled in Cleanup() to gracefully terminate all processes.
 	// Derive from context.Background() rather than the span context to avoid premature cancellation.
 	runningCtx, cancel := context.WithCancel(context.Background())
+	setup := &ShardSetup{
+		database: config.Database,
+		provisionConfig: provisionConfig{
+			multipoolerExtraArgs:            config.MultipoolerExtraArgs,
+			logLevel:                        config.LogLevel,
+			requireFailureSafeInitialCohort: config.RequireFailureSafeInitialCohort,
+		},
+		TempDir:            tempDir,
+		TempDirCleanup:     tempDirCleanup,
+		CellName:           config.CellName,
+		runningCtx:         runningCtx,
+		cancel:             cancel,
+		Multipoolers:       make(map[string]*MultipoolerInstance),
+		MultiorchInstances: make(map[string]*ProcessInstance),
+		MetricsPorts:       make(map[string]int),
+	}
+	complete := false
+	defer func() {
+		if !complete {
+			setup.Cleanup(true)
+		}
+	}()
 
 	// Start etcd for topology
 	t.Logf("Starting etcd for topology...")
@@ -483,7 +505,8 @@ func New(t *testing.T, opts ...SetupOption) *ShardSetup {
 		cancel()
 		t.Fatalf("failed to create etcd data directory: %v", err)
 	}
-	etcdClientAddr, etcdCmd, err := clustersetup.StartEtcd(runningCtx, t, etcdDataDir)
+	etcdClientAddr, etcdCmd, err := clustersetup.StartEtcd(runningCtx, t, etcdDataDir, &setup.ports)
+	setup.EtcdClientAddr, setup.EtcdCmd = etcdClientAddr, etcdCmd
 	if err != nil {
 		cancel()
 		t.Fatalf("failed to start etcd: %v", err)
@@ -491,6 +514,7 @@ func New(t *testing.T, opts ...SetupOption) *ShardSetup {
 
 	// Create topology server and cell
 	ts := clustersetup.CreateTopologyCell(t, etcdClientAddr, config.CellName)
+	setup.TopoServer = ts
 
 	// Create the database entry in topology with backup_location
 	var backupLocation *clustermetadatapb.BackupLocation
@@ -537,27 +561,9 @@ func New(t *testing.T, opts ...SetupOption) *ShardSetup {
 		t.Fatalf("%v", err)
 	}
 
-	setup := &ShardSetup{
-		database: config.Database,
-		provisionConfig: provisionConfig{
-			multipoolerExtraArgs:            config.MultipoolerExtraArgs,
-			logLevel:                        config.LogLevel,
-			requireFailureSafeInitialCohort: config.RequireFailureSafeInitialCohort,
-		},
-		TempDir:            tempDir,
-		TempDirCleanup:     tempDirCleanup,
-		EtcdClientAddr:     etcdClientAddr,
-		EtcdCmd:            etcdCmd,
-		TopoServer:         ts,
-		CellName:           config.CellName,
-		runningCtx:         runningCtx,
-		cancel:             cancel,
-		Multipoolers:       make(map[string]*MultipoolerInstance),
-		MultiorchInstances: make(map[string]*ProcessInstance),
-		MetricsPorts:       make(map[string]int),
-		BackupLocation:     backupLocation,
-		BackupCipherKey:    backupCipherKey,
-	}
+	setup.BackupLocation = backupLocation
+	setup.BackupCipherKey = backupCipherKey
+	setup.provisionConfig.multipoolerExtraArgs = config.MultipoolerExtraArgs
 
 	// Provision postgres-side TLS assets up front so every pgctld + multipooler
 	// shares the same CA / server cert. Done before the per-pooler loop so the
@@ -570,9 +576,9 @@ func New(t *testing.T, opts ...SetupOption) *ShardSetup {
 	var multipoolerInstances []*MultipoolerInstance
 	for i := 0; i < config.MultipoolerCount; i++ {
 		name := multipoolerName(i)
-		grpcPort := utils.GetFreePort(t)
-		pgPort := utils.GetFreePort(t)
-		multipoolerPort := utils.GetFreePort(t)
+		grpcPort := setup.ports.GetFreePort(t)
+		pgPort := setup.ports.GetFreePort(t)
+		multipoolerPort := setup.ports.GetFreePort(t)
 
 		inst := setup.CreateMultipoolerInstance(t, name, grpcPort, pgPort, multipoolerPort)
 		inst.Multipooler.ExtraArgs = append(inst.Multipooler.ExtraArgs, config.MultipoolerExtraArgs...)
@@ -604,7 +610,7 @@ func New(t *testing.T, opts ...SetupOption) *ShardSetup {
 
 		// Configure Prometheus metrics export on multipooler if enabled.
 		if config.EnableMetricsExport {
-			metricsPort := utils.GetFreePort(t)
+			metricsPort := setup.ports.GetFreePort(t)
 			setup.MetricsPorts[name] = metricsPort
 			inst.Multipooler.Environment = append(inst.Multipooler.Environment,
 				"OTEL_METRICS_EXPORTER=prometheus",
@@ -639,14 +645,14 @@ func New(t *testing.T, opts ...SetupOption) *ShardSetup {
 		}
 
 		// Allocate ports for multigateway
-		pgPort := utils.GetFreePort(t)
-		httpPort := utils.GetFreePort(t)
-		grpcPort := utils.GetFreePort(t)
+		pgPort := setup.ports.GetFreePort(t)
+		httpPort := setup.ports.GetFreePort(t)
+		grpcPort := setup.ports.GetFreePort(t)
 
 		// Allocate replica port if enabled
 		var replicaPgPort int
 		if config.EnableMultigatewayReplicaPort {
-			replicaPgPort = utils.GetFreePort(t)
+			replicaPgPort = setup.ports.GetFreePort(t)
 		}
 
 		// Create multigateway instance (doesn't start it)
@@ -664,7 +670,7 @@ func New(t *testing.T, opts ...SetupOption) *ShardSetup {
 
 		// Configure Prometheus metrics export if enabled.
 		if config.EnableMetricsExport {
-			metricsPort := utils.GetFreePort(t)
+			metricsPort := setup.ports.GetFreePort(t)
 			setup.MetricsPorts["multigateway"] = metricsPort
 			mgw.Environment = append(mgw.Environment,
 				"OTEL_METRICS_EXPORTER=prometheus",
@@ -686,8 +692,8 @@ func New(t *testing.T, opts ...SetupOption) *ShardSetup {
 	// Multiadmin is a passive observer of topology — order vs. bootstrap
 	// doesn't matter the way it does for multigateway query serving.
 	if config.EnableMultiadmin {
-		httpPort := utils.GetFreePort(t)
-		grpcPort := utils.GetFreePort(t)
+		httpPort := setup.ports.GetFreePort(t)
+		grpcPort := setup.ports.GetFreePort(t)
 
 		ma := setup.CreateMultiadminInstance(t, "multiadmin", httpPort, grpcPort)
 		ma.LogLevel = config.LogLevel
@@ -706,6 +712,7 @@ func New(t *testing.T, opts ...SetupOption) *ShardSetup {
 		}
 		t.Logf("Shard setup complete (uninitialized): %d multipoolers, %d multiorchs",
 			config.MultipoolerCount, config.MultiorchCount)
+		complete = true
 		return setup
 	}
 
@@ -726,6 +733,7 @@ func New(t *testing.T, opts ...SetupOption) *ShardSetup {
 	t.Logf("Shard setup complete: %d multipoolers, %d multiorchs, multigateway: %v",
 		config.MultipoolerCount, config.MultiorchCount, config.EnableMultigateway)
 
+	complete = true
 	return setup
 }
 

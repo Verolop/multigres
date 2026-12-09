@@ -81,7 +81,7 @@ func CreateDatabaseRecord(ts topoclient.Store, database string, backupLocation *
 // StartEtcd starts etcd without registering t.Cleanup() handlers
 // since cleanup is handled manually by TestMain via Cleanup().
 // Follows the pattern from multipooler/setup_test.go:startEtcdForSharedSetup.
-func StartEtcd(ctx context.Context, t *testing.T, dataDir string) (string, *executil.Cmd, error) {
+func StartEtcd(ctx context.Context, t *testing.T, dataDir string, ports *utils.PortReservations) (string, *executil.Cmd, error) {
 	t.Helper()
 
 	ctx, span := telemetry.Tracer().Start(ctx, "clustersetup/StartEtcd")
@@ -96,9 +96,9 @@ func StartEtcd(ctx context.Context, t *testing.T, dataDir string) (string, *exec
 	}
 
 	// Get ports for etcd (client, peer, and metrics)
-	clientPort := utils.GetFreePort(t)
-	peerPort := utils.GetFreePort(t)
-	metricsPort := utils.GetFreePort(t)
+	clientPort := ports.GetFreePort(t)
+	peerPort := ports.GetFreePort(t)
+	metricsPort := ports.GetFreePort(t)
 
 	span.SetAttributes(
 		attribute.Int("etcd.client_port", clientPort),
@@ -146,7 +146,7 @@ func StartEtcd(ctx context.Context, t *testing.T, dataDir string) (string, *exec
 		stopCancel()
 		span.RecordError(err)
 		span.SetStatus(codes.Error, "etcd not ready")
-		return "", nil, err
+		return "", cmd, err
 	}
 
 	return clientAddr, cmd, nil

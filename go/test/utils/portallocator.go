@@ -85,6 +85,41 @@ func getPoolClient() *poolserver.Client {
 // server, if in use) when the test completes via t.Cleanup.
 func GetFreePort(t *testing.T) int {
 	t.Helper()
+	port, release := reservePort(t)
+	t.Cleanup(release)
+	return port
+}
+
+// PortReservations holds ports for resources that outlive the creating test.
+// Its zero value is ready to use. Release only after stopping all resources;
+// allocations may run concurrently, but must finish before Release.
+type PortReservations struct {
+	mu       sync.Mutex
+	releases []func()
+}
+
+// GetFreePort reserves a bindable port until Release, rather than t.Cleanup.
+func (p *PortReservations) GetFreePort(t *testing.T) int {
+	t.Helper()
+	port, release := reservePort(t)
+	p.mu.Lock()
+	p.releases = append(p.releases, release)
+	p.mu.Unlock()
+	return port
+}
+
+// Release returns all reservations. Repeated calls are harmless.
+func (p *PortReservations) Release() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, release := range p.releases {
+		release()
+	}
+	p.releases = nil
+}
+
+func reservePort(t *testing.T) (int, func()) {
+	t.Helper()
 	if client := getPoolClient(); client != nil {
 		return getFreePortFromPool(t, client)
 	}
@@ -92,7 +127,7 @@ func GetFreePort(t *testing.T) int {
 }
 
 // getFreePortFromPool allocates a port through the running pool server.
-func getFreePortFromPool(t *testing.T, client *poolserver.Client) int {
+func getFreePortFromPool(t *testing.T, client *poolserver.Client) (int, func()) {
 	t.Helper()
 
 	port, err := client.AllocPort()
@@ -104,19 +139,17 @@ func getFreePortFromPool(t *testing.T, client *poolserver.Client) int {
 	// this process (belt-and-suspenders; the server already guarantees this).
 	portCache.Store(port, true)
 
-	t.Cleanup(func() {
+	return port, func() {
 		portCache.Delete(port)
 		if err := client.ReturnPort(port); err != nil {
-			t.Logf("warning: failed to return port %d to pool server: %v", port, err)
+			fmt.Fprintf(os.Stderr, "warning: failed to return port %d to pool server: %v\n", port, err)
 		}
-	})
-
-	return port
+	}
 }
 
 // getFreePortLocal is the original in-process port allocator used when the
 // pool server is not configured.
-func getFreePortLocal(t *testing.T) int {
+func getFreePortLocal(t *testing.T) (int, func()) {
 	t.Helper()
 
 	// Track listeners we need to keep open to prevent OS port reuse
@@ -142,10 +175,9 @@ func getFreePortLocal(t *testing.T) int {
 		if !alreadyExists {
 			// Successfully claimed this port
 			lis.Close()
-			t.Cleanup(func() {
+			return port, func() {
 				portCache.Delete(port)
-			})
-			return port
+			}
 		}
 
 		// Port already in cache - hold this listener open to prevent OS reuse

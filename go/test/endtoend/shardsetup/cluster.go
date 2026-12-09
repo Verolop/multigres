@@ -64,6 +64,7 @@ type ShardSetup struct {
 	// replace.
 	upgradePending bool
 	cancel         context.CancelFunc
+	ports          utils.PortReservations
 
 	// MultipoolerInstances indexed by name (e.g., "pooler-1", "pooler-2", "pooler-3")
 	Multipoolers map[string]*MultipoolerInstance
@@ -293,13 +294,13 @@ func (s *ShardSetup) newMultipoolerInstance(t *testing.T, name string, grpcPort,
 	}
 
 	// Allocate a port for pgBackRest server (one per multipooler)
-	pgbackrestPort := utils.GetFreePort(t)
+	pgbackrestPort := s.ports.GetFreePort(t)
 
 	// Allocate an HTTP port for pgctld health endpoints
-	pgctldHttpPort := utils.GetFreePort(t)
+	pgctldHttpPort := s.ports.GetFreePort(t)
 
 	// Allocate an HTTP port for multipooler (prevents port collision with dynamic allocation)
-	multipoolerHttpPort := utils.GetFreePort(t)
+	multipoolerHttpPort := s.ports.GetFreePort(t)
 
 	// Create pgctld instance
 	pgbackrestCertDir := filepath.Join(s.TempDir, "certs")
@@ -381,8 +382,8 @@ func (s *ShardSetup) newMultiorchInstance(t *testing.T, name string, watchTarget
 	err := os.MkdirAll(orchDataDir, 0o755)
 	require.NoError(t, err)
 
-	grpcPort := utils.GetFreePort(t)
-	httpPort := utils.GetFreePort(t)
+	grpcPort := s.ports.GetFreePort(t)
+	httpPort := s.ports.GetFreePort(t)
 
 	instance := &ProcessInstance{
 		Name:                     name,
@@ -516,14 +517,14 @@ func (s *ShardSetup) Cleanup(testsFailed bool) {
 		mo.TerminateGracefully(logf, 5*time.Second)
 	}
 
-	// Join etcd shutdown before removing its data directory. Cancelling the
-	// running context alone only starts asynchronous orphan-wrapper cleanup.
+	// Join etcd shutdown before returning its ports or removing its directory.
+	etcdStopped := true
 	if s.EtcdCmd != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_, stopped := s.EtcdCmd.Stop(ctx)
+		_, etcdStopped = s.EtcdCmd.Stop(ctx)
 		cancel()
-		if !stopped {
-			logf("etcd did not stop; preserving the test directory")
+		if !etcdStopped {
+			logf("etcd did not stop; retaining cluster ports and directory")
 			testsFailed = true
 		}
 	}
@@ -539,6 +540,10 @@ func (s *ShardSetup) Cleanup(testsFailed bool) {
 	// Close topology server (can do this immediately since context cancellation is async)
 	if s.TopoServer != nil {
 		s.TopoServer.Close()
+	}
+
+	if etcdStopped {
+		s.ports.Release()
 	}
 
 	// Release segments of postmasters that died uncleanly, even when the temp

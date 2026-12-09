@@ -135,6 +135,7 @@ type Setup struct {
 	tempDirCleanup func()
 	runningCtx     context.Context
 	cancel         context.CancelFunc
+	ports          utils.PortReservations
 }
 
 var _ clustersetup.Cluster = (*Setup)(nil)
@@ -168,17 +169,23 @@ func New(t *testing.T, opts ...Option) *Setup {
 		runningCtx:     runningCtx,
 		cancel:         cancel,
 	}
+	complete := false
+	defer func() {
+		if !complete {
+			s.Cleanup(true)
+		}
+	}()
 
 	t.Logf("Starting etcd for topology...")
 	etcdDataDir := filepath.Join(tempDir, "etcd_data")
 	require.NoError(t, os.MkdirAll(etcdDataDir, 0o755))
-	etcdClientAddr, etcdCmd, err := clustersetup.StartEtcd(runningCtx, t, etcdDataDir)
+	etcdClientAddr, etcdCmd, err := clustersetup.StartEtcd(runningCtx, t, etcdDataDir, &s.ports)
+	s.etcdCmd = etcdCmd
 	if err != nil {
 		cancel()
 		t.Fatalf("failed to start etcd: %v", err)
 	}
 	s.EtcdClientAddr = etcdClientAddr
-	s.etcdCmd = etcdCmd
 	s.TopoServer = clustersetup.CreateTopologyCell(t, etcdClientAddr, cellName)
 
 	backupDir := filepath.Join(tempDir, "backup-repo")
@@ -196,7 +203,7 @@ func New(t *testing.T, opts ...Option) *Setup {
 	// pgctld runs PostgreSQL. No pgBackRest TLS server: a static leader backs
 	// up and restores locally.
 	s.Pgctld = clustersetup.CreatePgctldInstance(t, serviceID, tempDir,
-		utils.GetFreePort(t), utils.GetFreePort(t), utils.GetFreePort(t), 0, "", backupLocation)
+		s.ports.GetFreePort(t), s.ports.GetFreePort(t), s.ports.GetFreePort(t), 0, "", backupLocation)
 	s.Pgctld.PgInitdbArgs = cfg.pgInitdbArgs
 	s.Pgctld.PgInitdbExtraConfFiles = append(s.Pgctld.PgInitdbExtraConfFiles, cfg.pgInitdbExtraConfFiles...)
 	s.Minigres = s.newMinigresInstance(t, cfg)
@@ -213,6 +220,7 @@ func New(t *testing.T, opts ...Option) *Setup {
 	s.waitForPrimary(t)
 	s.saveBaselineGucs(t)
 	s.WaitForQueryServing(t)
+	complete = true
 	return s
 }
 
@@ -243,9 +251,9 @@ func (s *Setup) newMinigresInstance(t *testing.T, cfg *config) *clustersetup.Pro
 		Cell:       cellName,
 		ServiceID:  serviceID,
 		LogFile:    logFile,
-		PgPort:     utils.GetFreePort(t),
-		GrpcPort:   utils.GetFreePort(t),
-		HttpPort:   utils.GetFreePort(t),
+		PgPort:     s.ports.GetFreePort(t),
+		GrpcPort:   s.ports.GetFreePort(t),
+		HttpPort:   s.ports.GetFreePort(t),
 		PgctldAddr: fmt.Sprintf("localhost:%d", s.Pgctld.GrpcPort),
 		EtcdAddr:   s.EtcdClientAddr,
 		GlobalRoot: clustersetup.GlobalTopologyRoot,
@@ -566,11 +574,24 @@ func (s *Setup) Cleanup(testsFailed bool) {
 		// pgctld stops PostgreSQL through gRPC before it is signalled.
 		s.Pgctld.TerminateGracefully(logf, 15*time.Second)
 	}
+	etcdStopped := true
+	if s.etcdCmd != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, etcdStopped = s.etcdCmd.Stop(ctx)
+		cancel()
+		if !etcdStopped {
+			logf("etcd did not stop; retaining cluster ports and directory")
+			testsFailed = true
+		}
+	}
 	if s.cancel != nil {
 		s.cancel()
 	}
 	if s.TopoServer != nil {
 		s.TopoServer.Close()
+	}
+	if etcdStopped {
+		s.ports.Release()
 	}
 	if s.tempDirCleanup != nil && !testsFailed {
 		s.tempDirCleanup()

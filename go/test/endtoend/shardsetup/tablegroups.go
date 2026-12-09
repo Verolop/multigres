@@ -345,7 +345,7 @@ func (s *ShardSetup) provision(t *testing.T, reqs []provisionRequest) []*Provisi
 			}
 			for i := range count {
 				name := fmt.Sprintf("%s-%d-%s-%d", g.Name, g.ID, shard, i)
-				inst := s.newMultipoolerInstance(t, name, utils.GetFreePort(t), utils.GetFreePort(t), utils.GetFreePort(t))
+				inst := s.newMultipoolerInstance(t, name, s.ports.GetFreePort(t), s.ports.GetFreePort(t), s.ports.GetFreePort(t))
 				inst.Multipooler.ExtraArgs = append(inst.Multipooler.ExtraArgs,
 					"--table-group", g.Name,
 					"--shard", shard,

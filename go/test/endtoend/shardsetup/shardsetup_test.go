@@ -15,11 +15,15 @@
 package shardsetup
 
 import (
+	"bufio"
 	"context"
 	"database/sql"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -51,6 +55,90 @@ func TestCleanupStopsEtcdBeforeRemovingDirectory(t *testing.T) {
 	}}
 	setup.Cleanup(false)
 	assert.True(t, removed, "successful shutdown must still remove the directory")
+}
+
+func TestClusterPortsOutliveCreatingTest(t *testing.T) {
+	const childEnv = "MULTIGRES_PORT_LIFETIME_CHILD"
+	if os.Getenv(childEnv) == "1" {
+		setup := &ShardSetup{TempDir: t.TempDir()}
+		defer setup.Cleanup(false)
+		var orch *ProcessInstance
+		t.Run("create", func(t *testing.T) {
+			orch, _ = setup.CreateMultiorchInstance(t, "orch", nil, &SetupConfig{})
+		})
+		require.NotNil(t, orch)
+		reserved := []int{orch.GrpcPort, orch.HttpPort}
+		// Another consumer must not receive a shared resource's port just
+		// because the test that allocated it has finished.
+		assert.NotContains(t, reserved, utils.GetFreePort(t))
+		setup.Cleanup(false)
+		assert.Contains(t, reserved, utils.GetFreePort(t), "cluster teardown must release its ports")
+		return
+	}
+
+	// A deterministic pool reuses returned ports before choosing new ones.
+	// The subprocess isolates the allocator's process-wide connection from
+	// other tests; no PostgreSQL or Multigres processes are needed here.
+	var available []int
+	var listeners []net.Listener
+	for range 3 {
+		l, err := net.Listen("tcp", "localhost:0")
+		require.NoError(t, err)
+		listeners = append(listeners, l)
+		available = append(available, l.Addr().(*net.TCPAddr).Port)
+	}
+	for _, l := range listeners {
+		require.NoError(t, l.Close())
+	}
+	// t.TempDir paths can exceed macOS's 104-byte Unix socket limit.
+	dir, err := os.MkdirTemp("/tmp", "port-lifetime-")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, os.RemoveAll(dir)) })
+	socket := filepath.Join(dir, "pool.sock")
+	pool, err := net.Listen("unix", socket)
+	require.NoError(t, err)
+	defer pool.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn, err := pool.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		scanner := bufio.NewScanner(conn)
+		for scanner.Scan() {
+			fields := strings.Fields(scanner.Text())
+			switch fields[0] {
+			case "PING":
+				fmt.Fprintln(conn, "PONG")
+			case "ALLOC":
+				if len(available) == 0 {
+					fmt.Fprintln(conn, "ERR exhausted")
+					continue
+				}
+				port := available[0]
+				available = available[1:]
+				fmt.Fprintf(conn, "PORT %d\n", port)
+			case "RETURN":
+				port, err := strconv.Atoi(fields[1])
+				if err != nil {
+					return
+				}
+				available = append([]int{port}, available...)
+				fmt.Fprintln(conn, "OK")
+			}
+		}
+	}()
+	executable, err := os.Executable()
+	require.NoError(t, err)
+	cmd := executil.Command(t.Context(), executable, "-test.run=^TestClusterPortsOutliveCreatingTest$", "-test.count=1")
+	cmd.AddEnv(childEnv+"=1", "MULTIGRES_PORT_POOL_ADDR="+socket)
+	output, err := cmd.CombinedOutput()
+	// Unblock Accept too if the subprocess failed before connecting.
+	require.NoError(t, pool.Close())
+	<-done
+	require.NoError(t, err, "%s", output)
 }
 
 func skipIfShort(t *testing.T) {
